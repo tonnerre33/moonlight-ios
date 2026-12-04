@@ -9,14 +9,17 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
       - name: Show Xcode version
-        run: xcodebuild -version
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || xcodebuild -downloadPlatform iOS
 
       - name: Build for device without signing
         run: |
