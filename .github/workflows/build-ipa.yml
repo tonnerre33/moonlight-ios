@@ -26,7 +26,7 @@ jobs:
           xcodebuild -project Moonlight.xcodeproj -scheme Moonlight \
             -configuration Release -sdk iphoneos \
             -derivedDataPath build \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO             OTHER_CFLAGS='$(inherited) -include time.h' \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
 
