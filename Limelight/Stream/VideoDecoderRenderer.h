@@ -12,6 +12,10 @@
 
 #include "Limelight.h"
 
+// Posted on the main thread when the watchdog gives up on in-place recovery
+// and wants the stream to be torn down and restarted from scratch.
+extern NSString* const MLWatchdogRelaunchStreamNotification;
+
 @interface VideoDecoderRenderer : NSObject
 
 - (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing;

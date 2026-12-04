@@ -23,4 +23,7 @@
 
 -(void)updatePreferredDisplayMode:(BOOL)streamActive;
 
+// Returns YES once if the watchdog closed the last stream and wants it restarted
++(BOOL)consumeWatchdogRelaunchRequest;
+
 @end

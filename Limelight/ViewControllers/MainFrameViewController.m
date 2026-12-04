@@ -1110,6 +1110,19 @@ static NSMutableSet* hostList;
     // Check for a pending shortcut action when appearing
     [self handlePendingShortcutAction];
     
+    // Restart the stream the watchdog just closed (iPad wall display patch)
+    if ([StreamFrameViewController consumeWatchdogRelaunchRequest] && _streamConfig != nil) {
+        Log(LOG_W, @"Watchdog: restarting %@ in 3 seconds", _streamConfig.appName);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.navigationController.topViewController == self && self.presentedViewController == nil) {
+                [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+            }
+            else {
+                Log(LOG_W, @"Watchdog: restart skipped, app list is not in front");
+            }
+        });
+    }
+    
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(handleReturnToForeground)
                                                  name: UIApplicationDidBecomeActiveNotification

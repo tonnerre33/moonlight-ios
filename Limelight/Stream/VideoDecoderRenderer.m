@@ -19,6 +19,23 @@
 extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
 
+// ---- iPad wall display watchdog (local patch) ----
+// The video sometimes freezes after hours of streaming while frames keep
+// arriving and no decoder error is reported. The watchdog below detects a
+// stalled display layer and recovers, first in place (new display layer +
+// IDR frame), then by restarting the whole stream.
+NSString* const MLWatchdogRelaunchStreamNotification = @"MLWatchdogRelaunchStreamNotification";
+
+// Seconds the display layer may refuse new frames while frames keep arriving
+#define WATCHDOG_STALL_SECONDS 3.0
+// Frames must have been submitted within this many seconds for the stream to count as flowing
+#define WATCHDOG_FLOWING_SECONDS 2.0
+// In-place recoveries within WATCHDOG_ESCALATE_WINDOW before restarting the stream
+#define WATCHDOG_ESCALATE_COUNT 3
+#define WATCHDOG_ESCALATE_WINDOW 120.0
+// Preventive display layer reset interval in seconds (0 disables it)
+#define WATCHDOG_PREVENTIVE_RESET_SECONDS (30 * 60)
+
 @implementation VideoDecoderRenderer {
     StreamView* _view;
     id<ConnectionCallbacks> _callbacks;
@@ -35,6 +52,14 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     CADisplayLink* _displayLink;
     BOOL framePacing;
+    
+    NSTimer* _watchdogTimer;
+    CFTimeInterval _lastSubmitTime;
+    CFTimeInterval _notReadySince;
+    CFTimeInterval _lastLayerReset;
+    NSMutableArray<NSNumber*>* _recoveryTimes;
+    BOOL _decodeFailed;
+    BOOL _relaunchRequested;
 }
 
 - (void)reinitializeDisplayLayer
@@ -87,8 +112,14 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     framePacing = useFramePacing;
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
+    _recoveryTimes = [[NSMutableArray alloc] init];
     
     [self reinitializeDisplayLayer];
+    
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(displayLayerFailedToDecode:)
+                                                 name:AVSampleBufferDisplayLayerFailedToDecodeNotification
+                                               object:nil];
     
     return self;
 }
@@ -109,6 +140,93 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         _displayLink.preferredFramesPerSecond = self->frameRate;
     }
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    
+    _lastLayerReset = CACurrentMediaTime();
+    _watchdogTimer = [NSTimer timerWithTimeInterval:1.0
+                                             target:self
+                                           selector:@selector(watchdogTick:)
+                                           userInfo:nil
+                                            repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:_watchdogTimer forMode:NSRunLoopCommonModes];
+    Log(LOG_I, @"Watchdog: started (stall %.0fs, preventive reset every %ds)",
+        WATCHDOG_STALL_SECONDS, (int)WATCHDOG_PREVENTIVE_RESET_SECONDS);
+}
+
+- (void)displayLayerFailedToDecode:(NSNotification*)notification
+{
+    NSError* error = notification.userInfo[AVSampleBufferDisplayLayerFailedToDecodeNotificationErrorKey];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (notification.object == self->displayLayer) {
+            Log(LOG_E, @"Watchdog: display layer failed to decode: %@", error);
+            self->_decodeFailed = YES;
+        }
+    });
+}
+
+- (void)recoverDisplayLayerWithReason:(NSString*)reason
+{
+    CFTimeInterval now = CACurrentMediaTime();
+    
+    Log(LOG_W, @"Watchdog: recreating display layer (%@)", reason);
+    [self reinitializeDisplayLayer];
+    LiRequestIdrFrame();
+    
+    _decodeFailed = NO;
+    _notReadySince = 0;
+    _lastLayerReset = now;
+}
+
+- (void)watchdogTick:(NSTimer*)timer
+{
+    CFTimeInterval now = CACurrentMediaTime();
+    
+    // Only judge the decoder while video is actually arriving. A network
+    // outage is handled by the regular connection error logic.
+    if (_relaunchRequested || _lastSubmitTime == 0 || now - _lastSubmitTime > WATCHDOG_FLOWING_SECONDS) {
+        _notReadySince = 0;
+        return;
+    }
+    
+    NSString* stallReason = nil;
+    if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        stallReason = [NSString stringWithFormat:@"layer status failed: %@", displayLayer.error];
+    }
+    else if (_decodeFailed) {
+        stallReason = @"decode failure notification";
+    }
+    else if (!displayLayer.isReadyForMoreMediaData) {
+        if (_notReadySince == 0) {
+            _notReadySince = now;
+        }
+        else if (now - _notReadySince >= WATCHDOG_STALL_SECONDS) {
+            stallReason = [NSString stringWithFormat:@"layer not accepting frames for %.1fs", now - _notReadySince];
+        }
+    }
+    else {
+        _notReadySince = 0;
+    }
+    
+    if (stallReason != nil) {
+        [_recoveryTimes addObject:@(now)];
+        while (_recoveryTimes.count > 0 && now - _recoveryTimes.firstObject.doubleValue > WATCHDOG_ESCALATE_WINDOW) {
+            [_recoveryTimes removeObjectAtIndex:0];
+        }
+        
+        if (_recoveryTimes.count >= WATCHDOG_ESCALATE_COUNT) {
+            Log(LOG_E, @"Watchdog: %d recoveries in %.0fs (%@), restarting the stream",
+                (int)_recoveryTimes.count, WATCHDOG_ESCALATE_WINDOW, stallReason);
+            _relaunchRequested = YES;
+            [[NSNotificationCenter defaultCenter] postNotificationName:MLWatchdogRelaunchStreamNotification object:self];
+            return;
+        }
+        
+        [self recoverDisplayLayerWithReason:stallReason];
+        return;
+    }
+    
+    if (WATCHDOG_PREVENTIVE_RESET_SECONDS > 0 && now - _lastLayerReset >= WATCHDOG_PREVENTIVE_RESET_SECONDS) {
+        [self recoverDisplayLayerWithReason:@"preventive reset"];
+    }
 }
 
 // TODO: Refactor this
@@ -143,6 +261,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 - (void)stop
 {
     [_displayLink invalidate];
+    
+    // Timers must be invalidated on the thread they were scheduled on
+    NSTimer* watchdogTimer = _watchdogTimer;
+    _watchdogTimer = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [watchdogTimer invalidate];
+    });
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:AVSampleBufferDisplayLayerFailedToDecodeNotification
+                                                  object:nil];
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -596,6 +724,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     // Enqueue the next frame
     [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+    _lastSubmitTime = CACurrentMediaTime();
     
     if (du->frameType == FRAME_TYPE_IDR) {
         // Ensure the layer is visible now

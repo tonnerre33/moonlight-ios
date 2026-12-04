@@ -53,6 +53,21 @@
 #endif
 }
 
+static BOOL watchdogRelaunchPending = NO;
+
++ (BOOL)consumeWatchdogRelaunchRequest {
+    BOOL pending = watchdogRelaunchPending;
+    watchdogRelaunchPending = NO;
+    return pending;
+}
+
+- (void)watchdogRelaunchStream:(NSNotification*)notification {
+    // Same as the manual fix: leave the stream, then the app list starts it again
+    Log(LOG_W, @"Watchdog: closing the stream so it can be restarted");
+    watchdogRelaunchPending = YES;
+    [self returnToMainFrame];
+}
+
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
@@ -150,6 +165,11 @@
     _tipLabel.textColor = [UIColor whiteColor];
     _tipLabel.textAlignment = NSTextAlignmentCenter;
     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
+    
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(watchdogRelaunchStream:)
+                                                 name:MLWatchdogRelaunchStreamNotification
+                                               object:nil];
     
     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
                                             renderView:_streamView
