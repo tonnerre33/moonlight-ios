@@ -12,6 +12,7 @@
 // The bundled OpenSSL headers use time_t without including it,
 // which newer Xcode versions reject
 #include <time.h>
+#include <sys/_types/_time_t.h>
 #include <openssl/x509v3.h>
 #include <openssl/pkcs12.h>
 
