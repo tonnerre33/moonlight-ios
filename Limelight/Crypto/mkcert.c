@@ -1,4 +1,5 @@
 
+#include <time.h>
 #include "mkcert.h"
 
 #include <stdio.h>
